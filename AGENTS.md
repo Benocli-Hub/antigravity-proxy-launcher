@@ -15,6 +15,7 @@
 2. **不要写全局环境变量**（`setx` / 注册表 `Environment`）。只用进程级 `WSH.Environment("PROCESS")`，影响范围仅限本次启动的 Antigravity。
 3. **`.vbs` 必须保持纯 ASCII**。中文 Windows 上 `cscript.exe`/`wscript.exe` 按 GBK 解析 VBS，UTF-8 中文注释会报"未结束的字符串常量"。中文说明写在 Markdown，不要进 VBS。
 4. **先验证再下结论**。环境变量是否生效，唯一可靠的证据是 `netstat` 看到 Go 后端连到本地代理端口，以及日志里没有 `i/o timeout`。
+5. **不要为了兼容插件而在默认脚本里加命令行开关**。默认必须保持"零额外参数"。CDP 开关属于**用户按需自开**的选项，理由见 §1.1。
 
 ---
 
@@ -32,6 +33,44 @@ Antigravity 有两层网络栈：
 - 机制依赖：Windows `CreateProcess` 让子进程继承父进程环境块 → `language_server.exe` 拿到 `HTTPS_PROXY`。
 
 如果你看到用户说"AI 连不上但界面正常"，就是这个原因。
+
+---
+
+## 1.1 已知局限：与 CDP 注入类插件互斥（默认行为）
+
+有一类插件不改安装包，而是通过 **Chrome DevTools Protocol** 在运行时往界面注入 JS/CSS（主题、侧边栏增强等）。
+它们要求宿主启动时带 `--remote-debugging-port=0`；Antigravity v2.33.0+ 已把它改成显式 opt-in。
+这类插件通常**改写用户的快捷方式**来加这个参数（例：[Obsidian Prism](https://github.com/RMvdesi/obsidian-prism)，
+它会写 `%APPDATA%\...\Startup\*.lnk` 并在应用更新后自动恢复 `Antigravity.lnk` 上的参数）。
+
+**本启动器不读快捷方式，所以插件的参数进不来**，默认结果是"代理生效、插件失效"。
+
+这是**设计取舍，不是缺陷**。原则 1 要求不碰用户文件；用户要两者兼得，得自己改一行：
+
+```vbs
+WSH.Run """" & appPath & """ --remote-debugging-port=0", 1, False
+```
+
+### 为什么默认不开（不要"顺手帮忙"加进去）
+
+| 开了 | 后果 |
+|---|---|
+| 好 | 插件能挂载，代理同时生效 |
+| 坏 | Antigravity 会在 127.0.0.1 上开一个调试端口；攻击面变大；**不需要插件的用户被强加了一个他们没要的开关** |
+
+所以：**默认不加，README 里写清楚怎么加、加了有什么代价**。不要把它做成"自动检测到插件就加"——
+那会让行为随环境漂移，难以复现问题。
+
+### 若要验证改动是否两者都成立
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" |
+  Where-Object { $_.CommandLine -notmatch '--type=' } |
+  Select-Object -ExpandProperty CommandLine      # 应能看到 --remote-debugging-port=0
+Get-Content "$env:APPDATA\Antigravity\DevToolsActivePort"   # 第一行是端口
+$ls = (Get-Process language_server -ErrorAction SilentlyContinue).Id
+netstat -ano | Select-String ESTABLISHED | Select-String " $ls$"   # 应能看到本地代理端口
+```
 
 ---
 
@@ -69,8 +108,8 @@ VBS 已经按优先级自动探测这些来源，通常不需要你手动找。
 
 | 文件 | 允许改 | 约束 |
 |---|---|---|
-| `launch-antigravity.vbs` | ✅ 主文件 | **纯 ASCII**；保持"不修改用户文件"的原则 |
-| `README.md` | ✅ | UTF-8；不含本机隐私信息 |
+| `launch-antigravity.vbs` | ✅ 主文件 | **纯 ASCII**；保持"不修改用户文件"的原则；**默认不得附带命令行开关**（CDP 开关只是用户自选项） |
+| `README.md` | ✅ | UTF-8；不含本机隐私信息；改动指引要写清代价 |
 | `AGENTS.md` | ✅ | 同上 |
 | `LICENSE` | ⚠️ | MIT，一般不动 |
 
@@ -125,6 +164,9 @@ Select-String -Path "$env:APPDATA\Antigravity\logs\language_server.log" `
 | 应用换安装位置 | 用 `ANTIGRAVITY_PATH` 显式指定，或在 `FindApp()` 候选里加 |
 | Go 后端改名/拆分 | 确认新二进制是否也用 `net/http`；是则环境变量方案继续有效 |
 | 用户不是中文 Windows | VBS 纯 ASCII 依然安全；编码约束只在你加中文注释时才相关 |
+| 用户装了 CDP 注入类插件 | **不要改默认脚本**。指向 README 的「局限性」一节，让用户自己决定是否加 `--remote-debugging-port=0` |
+| 用户说"插件不生效/总弹重启提示" | 同上。这是默认取舍，不是 bug；不要试图"自动检测插件" |
+| 用户说"快捷方式参数被改回去了" | 是插件在维护它（例如 Obsidian Prism 会在更新后自动恢复）。与 VBS 无关，从 VBS 启动不受影响 |
 
 ---
 

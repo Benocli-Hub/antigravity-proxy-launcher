@@ -131,6 +131,116 @@ $env:ANTIGRAVITY_PROXY = "http://127.0.0.1:10809"
 
 ---
 
+## 局限性：与 UI 注入类插件不能自动共存
+
+**这不是 bug，是本方案"不碰你的文件"这条设计的必然代价。你需要知道它，并在需要时自己改一行。**
+
+Antigravity 的"启动入口"和"代理入口"是两条路：
+
+- **代理**只认**环境变量**，而环境变量只有在**父进程**里设好、由子进程继承才有效。
+- **本启动器**的做法是：自己在 VBS 进程里设好变量，再 `WSH.Run` 直接拉起 `Antigravity.exe`。
+- 它**不读取、也不修改**你的开始菜单 / 桌面 / 任务栏快捷方式。
+
+于是出现一个分界：**只有"从本启动器启动的实例"才带代理。**
+
+### 什么样的插件会受影响
+
+有些插件不改安装包，而是**通过 Chrome DevTools Protocol（CDP）在运行时往界面里注入 JS/CSS**（主题美化、侧边栏增强、翻译栏之类）。它们的工作前提是宿主进程启动时带了调试端口开关：
+
+```
+--remote-debugging-port=0
+```
+
+Antigravity v2.33.0+ 把这个桥接改成了**显式 opt-in**：不带这个参数就不开端口，插件也就挂不上。
+
+这类插件通常的做法是**改写你的 Antigravity 快捷方式**，往 `.lnk` 的 Arguments 里加这个参数（并在应用更新覆盖快捷方式后自动恢复）。举个已知例子：[Obsidian Prism](https://github.com/RMvdesi/obsidian-prism)。
+
+结果就是典型的"二选一"：
+
+| 启动入口 | 代理 | 插件界面 |
+|---|---|---|
+| 快捷方式（被插件改过） | ❌ 没有环境变量 | ✅ 有 CDP 端口 |
+| 本启动器（默认） | ✅ 有环境变量 | ❌ 没有 CDP 端口 |
+
+**本启动器默认不传任何命令行开关**，所以默认行为是"代理优先，插件失效"。
+
+### 想两者兼得：自己改一行
+
+因为你从 VBS 启动，快捷方式根本不被读取，所以插件的参数没机会生效。解法是在**启动命令行**里补上这个开关——不是去改快捷方式，只是附加一个参数。
+
+打开 `launch-antigravity.vbs`，找到这一句（在"4. launch"附近）：
+
+```vbs
+WSH.Run """" & appPath & """", 1, False
+```
+
+改成（注意：`--remote-debugging-port=0` 要写在**右边那个引号的外面**）：
+
+```vbs
+WSH.Run """" & appPath & """ --remote-debugging-port=0", 1, False
+```
+
+一字之差就会出问题。对比一下两者实际构造出的命令行：
+
+```vbs
+' ✅ 正确：参数留在引号外面
+WSH.Run """" & appPath & """ --remote-debugging-port=0", 1, False
+'   → "C:\...\Antigravity.exe" --remote-debugging-port=0      （路径一个参数，开关另一个参数）
+
+' ❌ 错误：参数被塞进了引号里面
+WSH.Run """" & appPath & " --remote-debugging-port=0""", 1, False
+'   → "C:\...\Antigravity.exe --remote-debugging-port=0"      （整个被当成一个路径 → 找不到 exe）
+```
+
+第二种写法**语法能通过**，但运行时会因为"exe 路径里包含空格和参数"而启动失败——所以只做语法检查是不够的，要看进程真的起来了。
+
+保存后双击即可。这样一次启动同时满足：环境变量（代理）+ CDP 端口（插件）。
+
+改完先做个语法预检（不启动应用，只验证能不能被解析）：
+
+```bash
+python - <<'PY'
+s = open('launch-antigravity.vbs','rb').read().decode('ascii')
+i = s.find('Option Explicit') + len('Option Explicit')
+open('_chk.vbs','w',encoding='ascii',newline='').write(s[:i] + '\r\nWScript.Quit 0\r\n' + s[i:])
+PY
+cscript //nologo _chk.vbs   # 无输出 = 语法 OK
+rm -f _chk.vbs
+```
+
+> 注意：请保持整个 `.vbs` 为**纯 ASCII**（见下面的编码约定）。上面这行不含非 ASCII 字符，直接替换是安全的。
+> 也不要改换行符为 LF——仓库的 `.gitattributes` 会把 `.vbs` 检出为 CRLF，手动改时保持 CRLF 即可。
+
+### 改完后怎么验证
+
+```powershell
+# 1. 主进程命令行应带开关
+Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe'" |
+  Where-Object { $_.CommandLine -notmatch '--type=' } |
+  Select-Object -ExpandProperty CommandLine
+
+# 2. 端口发布文件应出现（第一行是端口号）
+Get-Content "$env:APPDATA\Antigravity\DevToolsActivePort"
+
+# 3. 代理仍然生效：Go 后端应有连到本地代理端口的连接
+$ls = (Get-Process language_server -ErrorAction SilentlyContinue).Id
+netstat -ano | Select-String ESTABLISHED | Select-String " $ls$"
+```
+
+三者都满足，就说明代理和插件都在工作。
+
+### 反过来：加了这个参数有没有副作用
+
+需要你自己权衡：
+
+- 它会让 Antigravity 在 `127.0.0.1` 上开一个**临时调试端口**（端口随机，绑定回环，非全网监听）。
+- 该端口只对本机可访问，配合 Antigravity 自己生成的 token 文件使用。
+- 如果你不需要任何 CDP 插件，**保持默认（不传）即可**，攻击面更小。
+
+本方案不替你做这个决定，也不在默认配置里替你开启。
+
+---
+
 ## 文件说明
 
 ```
@@ -161,6 +271,9 @@ antigravity-proxy-launcher/
 | 报 "Antigravity.exe not found" | 应用不在标准位置，用 `ANTIGRAVITY_PATH` 指定完整路径 |
 | AI 仍超时 | ① 确认代理软件在跑；② 端口对不对（用 `ANTIGRAVITY_PROXY` 显式指定）；③ 目标域名是否命中代理规则 |
 | 提示端口未在监听 | 代理软件没启动，先启动它 |
+| 装了界面美化插件，用本启动器时插件不生效 | 预期行为。见「局限性：与 UI 注入类插件不能自动共存」一节，自己加 `--remote-debugging-port=0` |
+| 插件每次启动都弹「是否重启 Antigravity」 | 它检测到进程没有 CDP 端口。加参数即可，或直接选"否" |
+| 快捷方式里的参数被改回去了 | 是插件在维护它（应用更新覆盖后会自动恢复）。与本启动器无关，从 VBS 启动不受影响 |
 
 ---
 
